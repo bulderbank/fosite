@@ -276,6 +276,19 @@ type Requester interface {
 	Sanitize(allowedParameters []string) Requester
 }
 
+// RefreshTokenAccessRequester is an extended AccessRequester that preserves the
+// original refresh token scopes when a refresh request narrows scopes.
+type RefreshTokenAccessRequester interface {
+	// SetOriginalRefreshTokenScopes records the original refresh token's requested and granted scopes.
+	SetOriginalRefreshTokenScopes(requestedScopes, grantedScopes Arguments)
+
+	// SanitizeRefreshTokenRequester returns a sanitized copy of this requester with the original
+	// refresh token scopes restored so narrowing an access token does not narrow future refreshes.
+	SanitizeRefreshTokenRequester(allowedParameters []string) Requester
+
+	AccessRequester
+}
+
 // AccessRequester is a token endpoint's request context.
 type AccessRequester interface {
 	// GetGrantTypes returns the requests grant type.

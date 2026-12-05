@@ -30,6 +30,9 @@ type RefreshTokenGrantHandler struct {
 		fosite.AudienceStrategyProvider
 		fosite.RefreshTokenScopesProvider
 	}
+
+	// IgnoreRequestedScopeNotInOriginalGrant filters out requested refresh scopes not originally granted instead of returning ErrInvalidScope.
+	IgnoreRequestedScopeNotInOriginalGrant bool
 }
 
 // HandleTokenEndpointRequest implements https://tools.ietf.org/html/rfc6749#section-6
@@ -85,13 +88,40 @@ func (c *RefreshTokenGrantHandler) HandleTokenEndpointRequest(ctx context.Contex
 
 	request.SetID(originalRequest.GetID())
 	request.SetSession(originalRequest.GetSession().Clone())
-	request.SetRequestedScopes(originalRequest.GetRequestedScopes())
+
+	if rtRequest, ok := request.(fosite.RefreshTokenAccessRequester); ok {
+		rtRequest.SetOriginalRefreshTokenScopes(originalRequest.GetRequestedScopes(), originalRequest.GetGrantedScopes())
+	}
+
+	// RFC 6749 Section 6: omitted scope defaults to the scope originally granted by the resource owner.
+	if len(request.GetRequestedScopes()) == 0 {
+		request.SetRequestedScopes(originalRequest.GetGrantedScopes())
+	}
+
 	request.SetRequestedAudience(originalRequest.GetRequestedAudience())
 
-	for _, scope := range originalRequest.GetGrantedScopes() {
-		if !c.Config.GetScopeStrategy(ctx)(request.GetClient().GetScopes(), scope) {
+	strategy := c.Config.GetScopeStrategy(ctx)
+	originalScopes := originalRequest.GetGrantedScopes()
+
+	grantedScopes := make(fosite.Arguments, 0, len(request.GetRequestedScopes()))
+	for _, scope := range request.GetRequestedScopes() {
+		// Always compare against originally granted scopes using exact matching so custom/wildcard strategies cannot widen grants.
+		if !originalScopes.Has(scope) {
+			if c.IgnoreRequestedScopeNotInOriginalGrant {
+				continue
+			}
+
+			return errorsx.WithStack(fosite.ErrInvalidScope.WithHintf("The requested scope '%s' was not originally granted by the resource owner.", scope))
+		}
+
+		if !strategy(request.GetClient().GetScopes(), scope) {
 			return errorsx.WithStack(fosite.ErrInvalidScope.WithHintf("The OAuth 2.0 Client is not allowed to request scope '%s'.", scope))
 		}
+
+		grantedScopes = append(grantedScopes, scope)
+	}
+
+	for _, scope := range grantedScopes {
 		request.GrantScope(scope)
 	}
 
@@ -148,7 +178,13 @@ func (c *RefreshTokenGrantHandler) PopulateTokenEndpointResponse(ctx context.Con
 		return c.handleRefreshTokenEndpointStorageError(ctx, err)
 	}
 
-	if err = c.TokenRevocationStorage.CreateRefreshTokenSession(ctx, refreshSignature, accessSignature, storeReq); err != nil {
+	rtStoreReq := storeReq
+	if rtRequest, ok := requester.(fosite.RefreshTokenAccessRequester); ok {
+		rtStoreReq = rtRequest.SanitizeRefreshTokenRequester([]string{})
+		rtStoreReq.SetID(requester.GetID())
+	}
+
+	if err = c.TokenRevocationStorage.CreateRefreshTokenSession(ctx, refreshSignature, accessSignature, rtStoreReq); err != nil {
 		return c.handleRefreshTokenEndpointStorageError(ctx, err)
 	}
 

@@ -7,6 +7,10 @@ type AccessRequest struct {
 	GrantTypes       Arguments `json:"grantTypes" gorethink:"grantTypes"`
 	HandledGrantType Arguments `json:"handledGrantType" gorethink:"handledGrantType"`
 
+	originalRefreshRequestedScopes Arguments
+	originalRefreshGrantedScopes   Arguments
+	hasOriginalRefreshScopes       bool
+
 	Request
 }
 
@@ -22,4 +26,25 @@ func NewAccessRequest(session Session) *AccessRequest {
 
 func (a *AccessRequest) GetGrantTypes() Arguments {
 	return a.GrantTypes
+}
+
+// SetOriginalRefreshTokenScopes stores the original refresh token's requested and granted scopes.
+func (a *AccessRequest) SetOriginalRefreshTokenScopes(requestedScopes, grantedScopes Arguments) {
+	a.originalRefreshRequestedScopes = append(Arguments(nil), requestedScopes...)
+	a.originalRefreshGrantedScopes = append(Arguments(nil), grantedScopes...)
+	a.hasOriginalRefreshScopes = true
+}
+
+// SanitizeRefreshTokenRequester returns a sanitized copy with the original refresh token scopes restored.
+func (a *AccessRequest) SanitizeRefreshTokenRequester(allowedParameters []string) Requester {
+	sanitized := a.Sanitize(allowedParameters)
+	if !a.hasOriginalRefreshScopes {
+		return sanitized
+	}
+
+	req := sanitized.(*Request)
+	req.RequestedScope = append(Arguments(nil), a.originalRefreshRequestedScopes...)
+	req.GrantedScope = append(Arguments(nil), a.originalRefreshGrantedScopes...)
+
+	return req
 }
