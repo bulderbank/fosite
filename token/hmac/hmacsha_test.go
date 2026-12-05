@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/sha512"
 	"fmt"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/ory/fosite"
@@ -64,6 +66,27 @@ func TestSignature(t *testing.T) {
 	} {
 		assert.Equal(t, expected, cg.Signature(token))
 	}
+}
+
+func TestSignature_ManyDots_BoundedAllocation(t *testing.T) {
+	const (
+		dotCount      = 5_000_000
+		maxAllocBytes = 64 * 1024
+	)
+
+	cg := HMACStrategy{}
+	token := strings.Repeat(".", dotCount)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	sig := cg.Signature(token)
+	runtime.ReadMemStats(&after)
+
+	assert.Empty(t, sig)
+	allocatedBytes := after.TotalAlloc - before.TotalAlloc
+	assert.Less(t, allocatedBytes, uint64(maxAllocBytes),
+		"Signature allocated %d bytes for a %d-byte token, want bounded allocation", allocatedBytes, len(token))
 }
 
 func TestValidateSignatureRejects(t *testing.T) {
