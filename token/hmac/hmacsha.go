@@ -157,12 +157,16 @@ func (c *HMACStrategy) validate(ctx context.Context, secret []byte, token string
 	return nil
 }
 
+// Signature returns the signature segment of an HMAC token, or "" when the token does not contain exactly one dot.
 func (*HMACStrategy) Signature(token string) string {
-	split := strings.Split(token, ".")
-	if len(split) != 2 {
+	// Count dots before splitting to avoid allocating a slice proportional to attacker-controlled input.
+	if strings.Count(token, ".") != 1 {
 		return ""
 	}
-	return split[1]
+
+	_, sig, _ := strings.Cut(token, ".")
+
+	return sig
 }
 
 // GenerateHMACForString returns an HMAC for a string
