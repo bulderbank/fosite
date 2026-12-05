@@ -436,6 +436,33 @@ func (s *AuthorizeJWTGrantRequestHandlerTestSuite) TestAssertionWithoutRequiredI
 	)
 }
 
+func (s *AuthorizeJWTGrantRequestHandlerTestSuite) TestAssertionWithIssueDateInFuture() {
+	ctx := context.Background()
+	s.accessRequest.GrantTypes = []string{grantTypeJWTBearer}
+	keyID := "my_key"
+	pubKey := s.createJWK(s.privateKey.Public(), keyID)
+	issuedAt := time.Now().Add(time.Hour)
+	cl := s.createStandardClaim()
+	cl.IssuedAt = jwt.NewNumericDate(issuedAt)
+	cl.Expiry = jwt.NewNumericDate(issuedAt.Add(time.Minute))
+	s.handler.Config.(*fosite.Config).GrantTypeJWTBearerIssuedDateOptional = false
+	s.handler.Config.(*fosite.Config).GrantTypeJWTBearerMaxDuration = time.Hour * 24 * 30
+	s.accessRequest.Form.Add("assertion", s.createTestAssertion(cl, keyID))
+	s.mockStore.EXPECT().GetPublicKey(ctx, cl.Issuer, cl.Subject, keyID).Return(&pubKey, nil)
+
+	handleErr := s.handler.HandleTokenEndpointRequest(ctx, s.accessRequest)
+
+	s.True(errors.Is(handleErr, fosite.ErrInvalidGrant))
+	s.EqualError(handleErr, fosite.ErrInvalidGrant.Error(), "expected error, because iat claim in assertion is in the future")
+	s.Equal(
+		fmt.Sprintf(
+			"The JWT in \"assertion\" request parameter contains an \"iat\" (issued at) claim with value \"%s\" that is in the future.",
+			cl.IssuedAt.Time().Format(time.RFC3339),
+		),
+		fosite.ErrorToRFC6749Error(handleErr).HintField,
+	)
+}
+
 func (s *AuthorizeJWTGrantRequestHandlerTestSuite) TestAssertionWithIssueDateFarInPast() {
 	// arrange
 	ctx := context.Background()
