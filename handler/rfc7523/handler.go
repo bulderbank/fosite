@@ -264,6 +264,15 @@ func (c *Handler) validateTokenClaims(ctx context.Context, claims jwt.Claims, ke
 		)
 	}
 
+	if claims.IssuedAt != nil && claims.IssuedAt.Time().After(time.Now()) {
+		return errorsx.WithStack(fosite.ErrInvalidGrant.
+			WithHintf(
+				"The JWT in \"assertion\" request parameter contains an \"iat\" (issued at) claim with value \"%s\" that is in the future.",
+				claims.IssuedAt.Time().Format(time.RFC3339),
+			),
+		)
+	}
+
 	var issuedDate time.Time
 	if claims.IssuedAt != nil {
 		issuedDate = claims.IssuedAt.Time()
