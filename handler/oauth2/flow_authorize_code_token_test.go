@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sync"
 	"testing" //"time"
 
 	"time"
@@ -442,12 +443,16 @@ func TestAuthorizeCode_HandleTokenEndpointRequest(t *testing.T) {
 }
 
 func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
+	type txContextKey struct{}
+
 	var mockTransactional *internal.MockTransactional
 	var mockCoreStore *internal.MockCoreStorage
+	var mockRevocationStore *internal.MockTokenRevocationStorage
 	strategy := hmacshaStrategy
 	request := &fosite.AccessRequest{
 		GrantTypes: fosite.Arguments{"authorization_code"},
 		Request: fosite.Request{
+			ID: "req-id-1",
 			Client: &fosite.DefaultClient{
 				GrantTypes: fosite.Arguments{"authorization_code", "refresh_token"},
 			},
@@ -461,6 +466,7 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 	request.Form = url.Values{"code": {token}}
 	response := fosite.NewAccessResponse()
 	propagatedContext := context.Background()
+	txContext := context.WithValue(propagatedContext, txContextKey{}, "tx")
 
 	// some storage implementation that has support for transactions, notice the embedded type `storage.Transactional`
 	type transactionalStore struct {
@@ -476,33 +482,33 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 		{
 			description: "transaction should be committed successfully if no errors occur",
 			setup: func() {
-				mockCoreStore.
-					EXPECT().
-					GetAuthorizeCodeSession(gomock.Any(), gomock.Any(), gomock.Any()).
-					Return(request, nil).
-					Times(1)
 				mockTransactional.
 					EXPECT().
 					BeginTX(propagatedContext).
-					Return(propagatedContext, nil)
+					Return(txContext, nil)
 				mockCoreStore.
 					EXPECT().
-					InvalidateAuthorizeCodeSession(gomock.Any(), gomock.Any()).
+					GetAuthorizeCodeSession(txContext, gomock.Any(), gomock.Any()).
+					Return(request, nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					InvalidateAuthorizeCodeSession(txContext, gomock.Any()).
 					Return(nil).
 					Times(1)
 				mockCoreStore.
 					EXPECT().
-					CreateAccessTokenSession(propagatedContext, gomock.Any(), gomock.Any()).
+					CreateAccessTokenSession(txContext, gomock.Any(), gomock.Any()).
 					Return(nil).
 					Times(1)
 				mockCoreStore.
 					EXPECT().
-					CreateRefreshTokenSession(propagatedContext, gomock.Any(), gomock.Any(), gomock.Any()).
+					CreateRefreshTokenSession(txContext, gomock.Any(), gomock.Any(), gomock.Any()).
 					Return(nil).
 					Times(1)
 				mockTransactional.
 					EXPECT().
-					Commit(propagatedContext).
+					Commit(txContext).
 					Return(nil).
 					Times(1)
 			},
@@ -510,23 +516,23 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 		{
 			description: "transaction should be rolled back if `InvalidateAuthorizeCodeSession` returns an error",
 			setup: func() {
-				mockCoreStore.
-					EXPECT().
-					GetAuthorizeCodeSession(gomock.Any(), gomock.Any(), gomock.Any()).
-					Return(request, nil).
-					Times(1)
 				mockTransactional.
 					EXPECT().
 					BeginTX(propagatedContext).
-					Return(propagatedContext, nil)
+					Return(txContext, nil)
 				mockCoreStore.
 					EXPECT().
-					InvalidateAuthorizeCodeSession(gomock.Any(), gomock.Any()).
+					GetAuthorizeCodeSession(txContext, gomock.Any(), gomock.Any()).
+					Return(request, nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					InvalidateAuthorizeCodeSession(txContext, gomock.Any()).
 					Return(errors.New("Whoops, a nasty database error occurred!")).
 					Times(1)
 				mockTransactional.
 					EXPECT().
-					Rollback(propagatedContext).
+					Rollback(txContext).
 					Return(nil).
 					Times(1)
 			},
@@ -535,28 +541,28 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 		{
 			description: "transaction should be rolled back if `CreateAccessTokenSession` returns an error",
 			setup: func() {
-				mockCoreStore.
-					EXPECT().
-					GetAuthorizeCodeSession(gomock.Any(), gomock.Any(), gomock.Any()).
-					Return(request, nil).
-					Times(1)
 				mockTransactional.
 					EXPECT().
 					BeginTX(propagatedContext).
-					Return(propagatedContext, nil)
+					Return(txContext, nil)
 				mockCoreStore.
 					EXPECT().
-					InvalidateAuthorizeCodeSession(gomock.Any(), gomock.Any()).
+					GetAuthorizeCodeSession(txContext, gomock.Any(), gomock.Any()).
+					Return(request, nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					InvalidateAuthorizeCodeSession(txContext, gomock.Any()).
 					Return(nil).
 					Times(1)
 				mockCoreStore.
 					EXPECT().
-					CreateAccessTokenSession(propagatedContext, gomock.Any(), gomock.Any()).
+					CreateAccessTokenSession(txContext, gomock.Any(), gomock.Any()).
 					Return(errors.New("Whoops, a nasty database error occurred!")).
 					Times(1)
 				mockTransactional.
 					EXPECT().
-					Rollback(propagatedContext).
+					Rollback(txContext).
 					Return(nil).
 					Times(1)
 			},
@@ -565,11 +571,6 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 		{
 			description: "should result in a server error if transaction cannot be created",
 			setup: func() {
-				mockCoreStore.
-					EXPECT().
-					GetAuthorizeCodeSession(gomock.Any(), gomock.Any(), gomock.Any()).
-					Return(request, nil).
-					Times(1)
 				mockTransactional.
 					EXPECT().
 					BeginTX(propagatedContext).
@@ -580,23 +581,23 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 		{
 			description: "should result in a server error if transaction cannot be rolled back",
 			setup: func() {
-				mockCoreStore.
-					EXPECT().
-					GetAuthorizeCodeSession(gomock.Any(), gomock.Any(), gomock.Any()).
-					Return(request, nil).
-					Times(1)
 				mockTransactional.
 					EXPECT().
 					BeginTX(propagatedContext).
-					Return(propagatedContext, nil)
+					Return(txContext, nil)
 				mockCoreStore.
 					EXPECT().
-					InvalidateAuthorizeCodeSession(gomock.Any(), gomock.Any()).
+					GetAuthorizeCodeSession(txContext, gomock.Any(), gomock.Any()).
+					Return(request, nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					InvalidateAuthorizeCodeSession(txContext, gomock.Any()).
 					Return(errors.New("Whoops, a nasty database error occurred!")).
 					Times(1)
 				mockTransactional.
 					EXPECT().
-					Rollback(propagatedContext).
+					Rollback(txContext).
 					Return(errors.New("Whoops, unable to rollback transaction!")).
 					Times(1)
 			},
@@ -605,42 +606,197 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 		{
 			description: "should result in a server error if transaction cannot be committed",
 			setup: func() {
-				mockCoreStore.
-					EXPECT().
-					GetAuthorizeCodeSession(gomock.Any(), gomock.Any(), gomock.Any()).
-					Return(request, nil).
-					Times(1)
 				mockTransactional.
 					EXPECT().
 					BeginTX(propagatedContext).
-					Return(propagatedContext, nil)
+					Return(txContext, nil)
 				mockCoreStore.
 					EXPECT().
-					InvalidateAuthorizeCodeSession(gomock.Any(), gomock.Any()).
+					GetAuthorizeCodeSession(txContext, gomock.Any(), gomock.Any()).
+					Return(request, nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					InvalidateAuthorizeCodeSession(txContext, gomock.Any()).
 					Return(nil).
 					Times(1)
 				mockCoreStore.
 					EXPECT().
-					CreateAccessTokenSession(propagatedContext, gomock.Any(), gomock.Any()).
+					CreateAccessTokenSession(txContext, gomock.Any(), gomock.Any()).
 					Return(nil).
 					Times(1)
 				mockCoreStore.
 					EXPECT().
-					CreateRefreshTokenSession(propagatedContext, gomock.Any(), gomock.Any(), gomock.Any()).
+					CreateRefreshTokenSession(txContext, gomock.Any(), gomock.Any(), gomock.Any()).
 					Return(nil).
 					Times(1)
 				mockTransactional.
 					EXPECT().
-					Commit(propagatedContext).
+					Commit(txContext).
 					Return(errors.New("Whoops, unable to commit transaction!")).
 					Times(1)
 				mockTransactional.
 					EXPECT().
-					Rollback(propagatedContext).
+					Rollback(txContext).
 					Return(nil).
 					Times(1)
 			},
 			expectError: fosite.ErrServerError,
+		},
+		{
+			description: "should revoke tokens on outer context and return invalid_grant when GetAuthorizeCodeSession sees invalidated code",
+			setup: func() {
+				mockTransactional.
+					EXPECT().
+					BeginTX(propagatedContext).
+					Return(txContext, nil)
+				mockCoreStore.
+					EXPECT().
+					GetAuthorizeCodeSession(txContext, gomock.Any(), gomock.Any()).
+					Return(request, fosite.ErrInvalidatedAuthorizeCode).
+					Times(1)
+				mockTransactional.
+					EXPECT().
+					Rollback(txContext).
+					Return(nil).
+					Times(1)
+				mockRevocationStore.
+					EXPECT().
+					RevokeAccessToken(propagatedContext, request.GetID()).
+					Return(nil).
+					Times(1)
+				mockRevocationStore.
+					EXPECT().
+					RevokeRefreshToken(propagatedContext, request.GetID()).
+					Return(nil).
+					Times(1)
+			},
+			expectError: fosite.ErrInvalidGrant,
+		},
+		{
+			description: "should revoke tokens on outer context and return invalid_grant when InvalidateAuthorizeCodeSession sees invalidated code",
+			setup: func() {
+				mockTransactional.
+					EXPECT().
+					BeginTX(propagatedContext).
+					Return(txContext, nil)
+				mockCoreStore.
+					EXPECT().
+					GetAuthorizeCodeSession(txContext, gomock.Any(), gomock.Any()).
+					Return(request, nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					InvalidateAuthorizeCodeSession(txContext, gomock.Any()).
+					Return(fosite.ErrInvalidatedAuthorizeCode).
+					Times(1)
+				mockTransactional.
+					EXPECT().
+					Rollback(txContext).
+					Return(nil).
+					Times(1)
+				mockRevocationStore.
+					EXPECT().
+					RevokeAccessToken(propagatedContext, request.GetID()).
+					Return(nil).
+					Times(1)
+				mockRevocationStore.
+					EXPECT().
+					RevokeRefreshToken(propagatedContext, request.GetID()).
+					Return(nil).
+					Times(1)
+			},
+			expectError: fosite.ErrInvalidGrant,
+		},
+		{
+			description: "should revoke tokens on outer context and return invalid_grant when Commit sees invalidated code",
+			setup: func() {
+				mockTransactional.
+					EXPECT().
+					BeginTX(propagatedContext).
+					Return(txContext, nil)
+				mockCoreStore.
+					EXPECT().
+					GetAuthorizeCodeSession(txContext, gomock.Any(), gomock.Any()).
+					Return(request, nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					InvalidateAuthorizeCodeSession(txContext, gomock.Any()).
+					Return(nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					CreateAccessTokenSession(txContext, gomock.Any(), gomock.Any()).
+					Return(nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					CreateRefreshTokenSession(txContext, gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(nil).
+					Times(1)
+				mockTransactional.
+					EXPECT().
+					Commit(txContext).
+					Return(fosite.ErrInvalidatedAuthorizeCode).
+					Times(1)
+				mockTransactional.
+					EXPECT().
+					Rollback(txContext).
+					Return(nil).
+					Times(1)
+				mockRevocationStore.
+					EXPECT().
+					RevokeAccessToken(propagatedContext, request.GetID()).
+					Return(nil).
+					Times(1)
+				mockRevocationStore.
+					EXPECT().
+					RevokeRefreshToken(propagatedContext, request.GetID()).
+					Return(nil).
+					Times(1)
+			},
+			expectError: fosite.ErrInvalidGrant,
+		},
+		{
+			description: "should return invalid_grant when Commit returns serialization failure",
+			setup: func() {
+				mockTransactional.
+					EXPECT().
+					BeginTX(propagatedContext).
+					Return(txContext, nil)
+				mockCoreStore.
+					EXPECT().
+					GetAuthorizeCodeSession(txContext, gomock.Any(), gomock.Any()).
+					Return(request, nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					InvalidateAuthorizeCodeSession(txContext, gomock.Any()).
+					Return(nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					CreateAccessTokenSession(txContext, gomock.Any(), gomock.Any()).
+					Return(nil).
+					Times(1)
+				mockCoreStore.
+					EXPECT().
+					CreateRefreshTokenSession(txContext, gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(nil).
+					Times(1)
+				mockTransactional.
+					EXPECT().
+					Commit(txContext).
+					Return(fosite.ErrSerializationFailure).
+					Times(1)
+				mockTransactional.
+					EXPECT().
+					Rollback(txContext).
+					Return(nil).
+					Times(1)
+			},
+			expectError: fosite.ErrInvalidGrant,
 		},
 	} {
 		t.Run(fmt.Sprintf("scenario=%s", testCase.description), func(t *testing.T) {
@@ -649,6 +805,7 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 
 			mockTransactional = internal.NewMockTransactional(ctrl)
 			mockCoreStore = internal.NewMockCoreStorage(ctrl)
+			mockRevocationStore = internal.NewMockTokenRevocationStorage(ctrl)
 			testCase.setup()
 
 			handler := AuthorizeExplicitGrantHandler{
@@ -656,9 +813,10 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 					mockTransactional,
 					mockCoreStore,
 				},
-				AccessTokenStrategy:   strategy,
-				RefreshTokenStrategy:  strategy,
-				AuthorizeCodeStrategy: strategy,
+				TokenRevocationStorage: mockRevocationStore,
+				AccessTokenStrategy:    strategy,
+				RefreshTokenStrategy:   strategy,
+				AuthorizeCodeStrategy:  strategy,
 				Config: &fosite.Config{
 					ScopeStrategy:            fosite.HierarchicScopeStrategy,
 					AudienceMatchingStrategy: fosite.DefaultAudienceMatchingStrategy,
@@ -668,7 +826,299 @@ func TestAuthorizeCodeTransactional_HandleTokenEndpointRequest(t *testing.T) {
 
 			if err := handler.PopulateTokenEndpointResponse(propagatedContext, request, response); testCase.expectError != nil {
 				assert.EqualError(t, err, testCase.expectError.Error())
+			} else {
+				assert.NoError(t, err)
 			}
 		})
 	}
+}
+
+func TestAuthorizeCode_ConcurrentPopulateTokenEndpointResponse_IssuesSingleToken(t *testing.T) {
+	const concurrency = 20
+
+	ctx := context.Background()
+	store := storage.NewMemoryStore()
+	config := &fosite.Config{
+		ScopeStrategy:            fosite.HierarchicScopeStrategy,
+		AudienceMatchingStrategy: fosite.DefaultAudienceMatchingStrategy,
+		AccessTokenLifespan:      time.Minute,
+		AuthorizeCodeLifespan:    time.Minute,
+		RefreshTokenScopes:       []string{"offline"},
+	}
+
+	handler := AuthorizeExplicitGrantHandler{
+		CoreStorage:            store,
+		TokenRevocationStorage: store,
+		AuthorizeCodeStrategy:  hmacshaStrategy,
+		AccessTokenStrategy:    hmacshaStrategy,
+		RefreshTokenStrategy:   hmacshaStrategy,
+		Config:                 config,
+	}
+
+	code, sig, genErr := hmacshaStrategy.GenerateAuthorizeCode(ctx, nil)
+	require.NoError(t, genErr)
+
+	client := &fosite.DefaultClient{
+		ID:         "client-1",
+		GrantTypes: fosite.Arguments{"authorization_code", "refresh_token"},
+	}
+	authReq := &fosite.AuthorizeRequest{
+		Request: fosite.Request{
+			ID:           "concurrent-req-1",
+			Client:       client,
+			GrantedScope: fosite.Arguments{"foo", "offline"},
+			Session:      &fosite.DefaultSession{},
+			RequestedAt:  time.Now().UTC(),
+		},
+	}
+	require.NoError(t, store.CreateAuthorizeCodeSession(ctx, sig, authReq))
+
+	requests := make([]*fosite.AccessRequest, concurrency)
+	for i := range concurrency {
+		req := &fosite.AccessRequest{
+			GrantTypes: fosite.Arguments{"authorization_code"},
+			Request: fosite.Request{
+				Form:        url.Values{"code": {code}},
+				Client:      client,
+				Session:     &fosite.DefaultSession{},
+				RequestedAt: time.Now().UTC(),
+			},
+		}
+		require.NoError(t, handler.HandleTokenEndpointRequest(ctx, req))
+		requests[i] = req
+	}
+
+	type result struct {
+		accessToken string
+		err         error
+	}
+
+	start := make(chan struct{})
+	results := make(chan result, concurrency)
+	var wg sync.WaitGroup
+
+	for i := range concurrency {
+		wg.Add(1)
+		go func(req *fosite.AccessRequest) {
+			defer wg.Done()
+			<-start
+
+			resp := fosite.NewAccessResponse()
+			popErr := handler.PopulateTokenEndpointResponse(ctx, req, resp)
+			results <- result{accessToken: resp.GetAccessToken(), err: popErr}
+		}(requests[i])
+	}
+
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var successes int
+	var invalidGrants int
+	for res := range results {
+		if res.err == nil {
+			successes++
+			assert.NotEmpty(t, res.accessToken)
+		} else {
+			assert.ErrorIs(t, res.err, fosite.ErrInvalidGrant)
+			assert.Empty(t, res.accessToken)
+			invalidGrants++
+		}
+	}
+
+	assert.Equal(t, 1, successes)
+	assert.Equal(t, concurrency-1, invalidGrants)
+}
+
+type deferredTxKey struct{}
+
+type deferredTxState struct {
+	operations []func() error
+}
+
+// deferredCommitStore mirrors Spanner-style deferred transactions where queued
+// writes execute atomically on Commit and nested BeginTX fails.
+type deferredCommitStore struct {
+	*storage.MemoryStore
+	commitMu sync.Mutex
+}
+
+func (s *deferredCommitStore) BeginTX(ctx context.Context) (context.Context, error) {
+	if _, ok := ctx.Value(deferredTxKey{}).(*deferredTxState); ok {
+		return ctx, errors.New("nested transaction")
+	}
+
+	return context.WithValue(ctx, deferredTxKey{}, &deferredTxState{}), nil
+}
+
+func (s *deferredCommitStore) Commit(ctx context.Context) error {
+	state, ok := ctx.Value(deferredTxKey{}).(*deferredTxState)
+	if !ok || state == nil {
+		return nil
+	}
+
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+
+	for _, operation := range state.operations {
+		if opErr := operation(); opErr != nil {
+			return opErr
+		}
+	}
+
+	return nil
+}
+
+func (*deferredCommitStore) Rollback(context.Context) error {
+	return nil
+}
+
+func (s *deferredCommitStore) InvalidateAuthorizeCodeSession(ctx context.Context, code string) error {
+	if state, ok := ctx.Value(deferredTxKey{}).(*deferredTxState); ok && state != nil {
+		state.operations = append(state.operations, func() error {
+			return s.MemoryStore.InvalidateAuthorizeCodeSession(context.Background(), code)
+		})
+
+		return nil
+	}
+
+	return s.MemoryStore.InvalidateAuthorizeCodeSession(ctx, code)
+}
+
+func (s *deferredCommitStore) CreateAccessTokenSession(ctx context.Context, signature string, req fosite.Requester) error {
+	if state, ok := ctx.Value(deferredTxKey{}).(*deferredTxState); ok && state != nil {
+		state.operations = append(state.operations, func() error {
+			return s.MemoryStore.CreateAccessTokenSession(context.Background(), signature, req)
+		})
+
+		return nil
+	}
+
+	return s.MemoryStore.CreateAccessTokenSession(ctx, signature, req)
+}
+
+func (s *deferredCommitStore) CreateRefreshTokenSession(ctx context.Context, signature, accessSignature string, req fosite.Requester) error {
+	if state, ok := ctx.Value(deferredTxKey{}).(*deferredTxState); ok && state != nil {
+		state.operations = append(state.operations, func() error {
+			return s.MemoryStore.CreateRefreshTokenSession(context.Background(), signature, accessSignature, req)
+		})
+
+		return nil
+	}
+
+	return s.MemoryStore.CreateRefreshTokenSession(ctx, signature, accessSignature, req)
+}
+
+func TestAuthorizeCode_ConcurrentDeferredCommitStore_RevokesIssuedTokens(t *testing.T) {
+	const concurrency = 10
+
+	ctx := context.Background()
+	store := &deferredCommitStore{MemoryStore: storage.NewMemoryStore()}
+	config := &fosite.Config{
+		ScopeStrategy:            fosite.HierarchicScopeStrategy,
+		AudienceMatchingStrategy: fosite.DefaultAudienceMatchingStrategy,
+		AccessTokenLifespan:      time.Minute,
+		AuthorizeCodeLifespan:    time.Minute,
+		RefreshTokenScopes:       []string{"offline"},
+	}
+
+	handler := AuthorizeExplicitGrantHandler{
+		CoreStorage:            store,
+		TokenRevocationStorage: store,
+		AuthorizeCodeStrategy:  hmacshaStrategy,
+		AccessTokenStrategy:    hmacshaStrategy,
+		RefreshTokenStrategy:   hmacshaStrategy,
+		Config:                 config,
+	}
+
+	code, sig, genErr := hmacshaStrategy.GenerateAuthorizeCode(ctx, nil)
+	require.NoError(t, genErr)
+
+	client := &fosite.DefaultClient{
+		ID:         "client-1",
+		GrantTypes: fosite.Arguments{"authorization_code", "refresh_token"},
+	}
+	authReq := &fosite.AuthorizeRequest{
+		Request: fosite.Request{
+			ID:           "concurrent-deferred-req",
+			Client:       client,
+			GrantedScope: fosite.Arguments{"foo", "offline"},
+			Session:      &fosite.DefaultSession{},
+			RequestedAt:  time.Now().UTC(),
+		},
+	}
+	require.NoError(t, store.CreateAuthorizeCodeSession(ctx, sig, authReq))
+
+	requests := make([]*fosite.AccessRequest, concurrency)
+	for i := range concurrency {
+		req := &fosite.AccessRequest{
+			GrantTypes: fosite.Arguments{"authorization_code"},
+			Request: fosite.Request{
+				Form:        url.Values{"code": {code}},
+				Client:      client,
+				Session:     &fosite.DefaultSession{},
+				RequestedAt: time.Now().UTC(),
+			},
+		}
+		require.NoError(t, handler.HandleTokenEndpointRequest(ctx, req))
+		requests[i] = req
+	}
+
+	type result struct {
+		accessToken  string
+		refreshToken string
+		err          error
+	}
+
+	start := make(chan struct{})
+	results := make(chan result, concurrency)
+	var wg sync.WaitGroup
+
+	for i := range concurrency {
+		wg.Add(1)
+		go func(req *fosite.AccessRequest) {
+			defer wg.Done()
+			<-start
+
+			resp := fosite.NewAccessResponse()
+			popErr := handler.PopulateTokenEndpointResponse(ctx, req, resp)
+			refreshToken, _ := resp.GetExtra("refresh_token").(string)
+			results <- result{
+				accessToken:  resp.GetAccessToken(),
+				refreshToken: refreshToken,
+				err:          popErr,
+			}
+		}(requests[i])
+	}
+
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var winningAccessToken string
+	var winningRefreshToken string
+	var successes int
+	var invalidGrants int
+	for res := range results {
+		if res.err == nil {
+			successes++
+			winningAccessToken = res.accessToken
+			winningRefreshToken = res.refreshToken
+		} else {
+			assert.ErrorIs(t, res.err, fosite.ErrInvalidGrant)
+			assert.Empty(t, res.accessToken)
+			invalidGrants++
+		}
+	}
+
+	require.Equal(t, 1, successes)
+	require.Equal(t, concurrency-1, invalidGrants)
+
+	accessSig := hmacshaStrategy.AccessTokenSignature(ctx, winningAccessToken)
+	_, accessLookupErr := store.GetAccessTokenSession(ctx, accessSig, nil)
+	assert.ErrorIs(t, accessLookupErr, fosite.ErrNotFound)
+
+	refreshSig := hmacshaStrategy.RefreshTokenSignature(ctx, winningRefreshToken)
+	_, refreshLookupErr := store.GetRefreshTokenSession(ctx, refreshSig, nil)
+	assert.ErrorIs(t, refreshLookupErr, fosite.ErrInactiveToken)
 }

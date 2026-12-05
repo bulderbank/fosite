@@ -28,8 +28,10 @@ type AuthorizeCodeStorage interface {
 	GetAuthorizeCodeSession(ctx context.Context, code string, session fosite.Session) (request fosite.Requester, err error)
 
 	// InvalidateAuthorizeCodeSession is called when an authorize code is being used. The state of the authorization
-	// code should be set to invalid and consecutive requests to GetAuthorizeCodeSession should return the
-	// ErrInvalidatedAuthorizeCode error.
+	// code must be atomically transitioned from active to invalid so concurrent requests cannot exchange the same
+	// code twice. If the authorization code has already been invalidated, this method must return
+	// ErrInvalidatedAuthorizeCode. Consecutive requests to GetAuthorizeCodeSession must also return
+	// ErrInvalidatedAuthorizeCode.
 	InvalidateAuthorizeCodeSession(ctx context.Context, code string) (err error)
 }
 

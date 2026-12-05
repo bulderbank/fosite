@@ -58,3 +58,22 @@ func TestMemoryStore_Authenticate(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryStore_InvalidateAuthorizeCodeSession_SecondCallReturnsInvalidated(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	code := "auth-code-sig"
+
+	if createErr := store.CreateAuthorizeCodeSession(ctx, code, fosite.NewRequest()); createErr != nil {
+		t.Fatalf("CreateAuthorizeCodeSession() unexpected error: %v", createErr)
+	}
+
+	if firstErr := store.InvalidateAuthorizeCodeSession(ctx, code); firstErr != nil {
+		t.Fatalf("first InvalidateAuthorizeCodeSession() unexpected error: %v", firstErr)
+	}
+
+	secondErr := store.InvalidateAuthorizeCodeSession(ctx, code)
+	if !errors.Is(secondErr, fosite.ErrInvalidatedAuthorizeCode) {
+		t.Fatalf("second InvalidateAuthorizeCodeSession() error = %v, want %v", secondErr, fosite.ErrInvalidatedAuthorizeCode)
+	}
+}

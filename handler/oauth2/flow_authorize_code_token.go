@@ -38,18 +38,7 @@ func (c *AuthorizeExplicitGrantHandler) HandleTokenEndpointRequest(ctx context.C
 		}
 
 		// If an authorize code is used twice, we revoke all refresh and access tokens associated with this request.
-		reqID := authorizeRequest.GetID()
-		hint := "The authorization code has already been used."
-		debug := ""
-		if revErr := c.TokenRevocationStorage.RevokeAccessToken(ctx, reqID); revErr != nil {
-			hint += " Additionally, an error occurred during processing the access token revocation."
-			debug += "Revocation of access_token lead to error " + revErr.Error() + "."
-		}
-		if revErr := c.TokenRevocationStorage.RevokeRefreshToken(ctx, reqID); revErr != nil {
-			hint += " Additionally, an error occurred during processing the refresh token revocation."
-			debug += "Revocation of refresh_token lead to error " + revErr.Error() + "."
-		}
-		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(hint).WithDebug(debug))
+		return c.revokeAuthorizeCodeTokens(ctx, authorizeRequest.GetID())
 	} else if err != nil && errors.Is(err, fosite.ErrNotFound) {
 		return errorsx.WithStack(fosite.ErrInvalidGrant.WithWrap(err).WithDebug(err.Error()))
 	} else if err != nil {
@@ -116,6 +105,23 @@ func canIssueRefreshToken(ctx context.Context, c *AuthorizeExplicitGrantHandler,
 	return true
 }
 
+func (c *AuthorizeExplicitGrantHandler) revokeAuthorizeCodeTokens(ctx context.Context, reqID string) error {
+	hint := "The authorization code has already been used."
+	debug := ""
+
+	if revErr := c.TokenRevocationStorage.RevokeAccessToken(ctx, reqID); revErr != nil {
+		hint += " Additionally, an error occurred during processing the access token revocation."
+		debug += "Revocation of access_token lead to error " + revErr.Error() + "."
+	}
+
+	if revErr := c.TokenRevocationStorage.RevokeRefreshToken(ctx, reqID); revErr != nil {
+		hint += " Additionally, an error occurred during processing the refresh token revocation."
+		debug += "Revocation of refresh_token lead to error " + revErr.Error() + "."
+	}
+
+	return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(hint).WithDebug(debug))
+}
+
 func (c *AuthorizeExplicitGrantHandler) PopulateTokenEndpointResponse(ctx context.Context, requester fosite.AccessRequester, responder fosite.AccessResponder) (err error) {
 	if !c.CanHandleTokenEndpointRequest(ctx, requester) {
 		return errorsx.WithStack(fosite.ErrUnknownRequest)
@@ -123,12 +129,55 @@ func (c *AuthorizeExplicitGrantHandler) PopulateTokenEndpointResponse(ctx contex
 
 	code := requester.GetRequestForm().Get("code")
 	signature := c.AuthorizeCodeStrategy.AuthorizeCodeSignature(ctx, code)
-	authorizeRequest, err := c.CoreStorage.GetAuthorizeCodeSession(ctx, signature, requester.GetSession())
-	if err != nil {
-		return errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
-	} else if err := c.AuthorizeCodeStrategy.ValidateAuthorizeCode(ctx, requester, code); err != nil {
+
+	// Keep the non-transactional context so post-rollback revocation executes outside the failed transaction.
+	outerCtx := ctx
+
+	txCtx, beginErr := storage.MaybeBeginTx(outerCtx, c.CoreStorage)
+	if beginErr != nil {
+		return errorsx.WithStack(fosite.ErrServerError.WithWrap(beginErr).WithDebug(beginErr.Error()))
+	}
+
+	txActive := true
+	rollbackTx := func() error {
+		if !txActive {
+			return nil
+		}
+
+		txActive = false
+
+		return storage.MaybeRollbackTx(txCtx, c.CoreStorage)
+	}
+	defer func() {
+		if err != nil {
+			if rollBackTxnErr := rollbackTx(); rollBackTxnErr != nil {
+				err = errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebugf("error: %s; rollback error: %s", err, rollBackTxnErr))
+			}
+		}
+	}()
+
+	handleReuse := func(cause error, reqID string) error {
+		if rollBackTxnErr := rollbackTx(); rollBackTxnErr != nil {
+			return errorsx.WithStack(fosite.ErrServerError.WithWrap(cause).WithDebugf("error: %s; rollback error: %s", cause, rollBackTxnErr))
+		}
+
+		return c.revokeAuthorizeCodeTokens(outerCtx, reqID)
+	}
+
+	authorizeRequest, getErr := c.CoreStorage.GetAuthorizeCodeSession(txCtx, signature, requester.GetSession())
+	if errors.Is(getErr, fosite.ErrInvalidatedAuthorizeCode) {
+		if authorizeRequest == nil {
+			return fosite.ErrServerError.
+				WithHint("Misconfigured code lead to an error that prohibited the OAuth 2.0 Framework from processing this request.").
+				WithDebug("GetAuthorizeCodeSession must return a value for \"fosite.Requester\" when returning \"ErrInvalidatedAuthorizeCode\".")
+		}
+
+		return handleReuse(getErr, authorizeRequest.GetID())
+	} else if getErr != nil {
+		return errorsx.WithStack(fosite.ErrServerError.WithWrap(getErr).WithDebug(getErr.Error()))
+	} else if validateErr := c.AuthorizeCodeStrategy.ValidateAuthorizeCode(txCtx, requester, code); validateErr != nil {
 		// This needs to happen after store retrieval for the session to be hydrated properly
-		return errorsx.WithStack(fosite.ErrInvalidRequest.WithWrap(err).WithDebug(err.Error()))
+		return errorsx.WithStack(fosite.ErrInvalidRequest.WithWrap(validateErr).WithDebug(validateErr.Error()))
 	}
 
 	for _, scope := range authorizeRequest.GetGrantedScopes() {
@@ -139,52 +188,57 @@ func (c *AuthorizeExplicitGrantHandler) PopulateTokenEndpointResponse(ctx contex
 		requester.GrantAudience(audience)
 	}
 
-	access, accessSignature, err := c.AccessTokenStrategy.GenerateAccessToken(ctx, requester)
-	if err != nil {
-		return errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
+	access, accessSignature, accessErr := c.AccessTokenStrategy.GenerateAccessToken(txCtx, requester)
+	if accessErr != nil {
+		return errorsx.WithStack(fosite.ErrServerError.WithWrap(accessErr).WithDebug(accessErr.Error()))
 	}
 
 	var refresh, refreshSignature string
-	if canIssueRefreshToken(ctx, c, authorizeRequest) {
-		refresh, refreshSignature, err = c.RefreshTokenStrategy.GenerateRefreshToken(ctx, requester)
-		if err != nil {
-			return errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
+	if canIssueRefreshToken(txCtx, c, authorizeRequest) {
+		var refreshErr error
+		refresh, refreshSignature, refreshErr = c.RefreshTokenStrategy.GenerateRefreshToken(txCtx, requester)
+		if refreshErr != nil {
+			return errorsx.WithStack(fosite.ErrServerError.WithWrap(refreshErr).WithDebug(refreshErr.Error()))
 		}
 	}
 
-	ctx, err = storage.MaybeBeginTx(ctx, c.CoreStorage)
-	if err != nil {
-		return errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
+	if invErr := c.CoreStorage.InvalidateAuthorizeCodeSession(txCtx, signature); errors.Is(invErr, fosite.ErrInvalidatedAuthorizeCode) {
+		return handleReuse(invErr, authorizeRequest.GetID())
+	} else if errors.Is(invErr, fosite.ErrSerializationFailure) {
+		return errorsx.WithStack(fosite.ErrInvalidGrant.WithWrap(invErr).WithDebug(invErr.Error()).
+			WithHint("The authorization code could not be exchanged because of concurrent requests."))
+	} else if invErr != nil {
+		return errorsx.WithStack(fosite.ErrServerError.WithWrap(invErr).WithDebug(invErr.Error()))
 	}
-	defer func() {
-		if err != nil {
-			if rollBackTxnErr := storage.MaybeRollbackTx(ctx, c.CoreStorage); rollBackTxnErr != nil {
-				err = errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebugf("error: %s; rollback error: %s", err, rollBackTxnErr))
-			}
-		}
-	}()
 
-	if err = c.CoreStorage.InvalidateAuthorizeCodeSession(ctx, signature); err != nil {
-		return errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
-	} else if err = c.CoreStorage.CreateAccessTokenSession(ctx, accessSignature, requester.Sanitize([]string{})); err != nil {
-		return errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
-	} else if refreshSignature != "" {
-		if err = c.CoreStorage.CreateRefreshTokenSession(ctx, refreshSignature, accessSignature, requester.Sanitize([]string{})); err != nil {
-			return errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
+	if createAccessErr := c.CoreStorage.CreateAccessTokenSession(txCtx, accessSignature, requester.Sanitize([]string{})); createAccessErr != nil {
+		return errorsx.WithStack(fosite.ErrServerError.WithWrap(createAccessErr).WithDebug(createAccessErr.Error()))
+	}
+
+	if refreshSignature != "" {
+		if createRefreshErr := c.CoreStorage.CreateRefreshTokenSession(txCtx, refreshSignature, accessSignature, requester.Sanitize([]string{})); createRefreshErr != nil {
+			return errorsx.WithStack(fosite.ErrServerError.WithWrap(createRefreshErr).WithDebug(createRefreshErr.Error()))
 		}
 	}
+
+	if commitErr := storage.MaybeCommitTx(txCtx, c.CoreStorage); errors.Is(commitErr, fosite.ErrInvalidatedAuthorizeCode) {
+		return handleReuse(commitErr, authorizeRequest.GetID())
+	} else if errors.Is(commitErr, fosite.ErrSerializationFailure) {
+		return errorsx.WithStack(fosite.ErrInvalidGrant.WithWrap(commitErr).WithDebug(commitErr.Error()).
+			WithHint("The authorization code could not be exchanged because of concurrent requests."))
+	} else if commitErr != nil {
+		return errorsx.WithStack(fosite.ErrServerError.WithWrap(commitErr).WithDebug(commitErr.Error()))
+	}
+
+	txActive = false
 
 	responder.SetAccessToken(access)
 	responder.SetTokenType("bearer")
-	atLifespan := fosite.GetEffectiveLifespan(requester.GetClient(), fosite.GrantTypeAuthorizationCode, fosite.AccessToken, c.Config.GetAccessTokenLifespan(ctx))
+	atLifespan := fosite.GetEffectiveLifespan(requester.GetClient(), fosite.GrantTypeAuthorizationCode, fosite.AccessToken, c.Config.GetAccessTokenLifespan(outerCtx))
 	responder.SetExpiresIn(getExpiresIn(requester, fosite.AccessToken, atLifespan, time.Now().UTC()))
 	responder.SetScopes(requester.GetGrantedScopes())
 	if refresh != "" {
 		responder.SetExtra("refresh_token", refresh)
-	}
-
-	if err = storage.MaybeCommitTx(ctx, c.CoreStorage); err != nil {
-		return errorsx.WithStack(fosite.ErrServerError.WithWrap(err).WithDebug(err.Error()))
 	}
 
 	return nil
